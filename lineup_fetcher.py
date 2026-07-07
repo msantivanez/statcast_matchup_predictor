@@ -496,6 +496,42 @@ def _get(url: str, params: dict | None = None, timeout: int = 12) -> dict | None
         return None
 
 
+# Module-level cache: team_abbr -> set of active player IDs
+# Populated once per run by get_active_roster_ids()
+_ACTIVE_ROSTER_CACHE: dict[str, set] = {}
+
+
+def get_active_roster_ids(team_abbr: str) -> set[int]:
+    """
+    Fetch the current active 26-man roster IDs for a team from the MLB Stats API.
+    Uses rosterType=active which excludes IL, paternity list, and suspended list.
+    Cached in memory for the duration of the run (refreshes each new run).
+
+    Returns a set of player IDs currently on the active roster.
+    Returns an empty set if the API call fails (caller handles gracefully).
+    """
+    if team_abbr in _ACTIVE_ROSTER_CACHE:
+        return _ACTIVE_ROSTER_CACHE[team_abbr]
+
+    team_id = TEAM_ID_MAP.get(team_abbr)
+    if not team_id:
+        return set()
+
+    data = _get(f"{MLB_API}/teams/{team_id}/roster",
+                {"rosterType": "active", "season": 2026}) or {}
+    roster = data.get("roster", [])
+
+    active_ids = {m["person"]["id"] for m in roster}
+    _ACTIVE_ROSTER_CACHE[team_abbr] = active_ids
+
+    if active_ids:
+        log.info("  Active roster for %s: %d players", team_abbr, len(active_ids))
+    else:
+        log.warning("  Could not fetch active roster for %s — IL filter disabled", team_abbr)
+
+    return active_ids
+
+
 def fetch_player_season_stats(player_id: int, season: int = 2026,
                                group: str = "pitching") -> dict:
     url  = f"{MLB_API}/people/{player_id}/stats"
@@ -509,21 +545,28 @@ def fetch_player_season_stats(player_id: int, season: int = 2026,
 
 
 def enrich_pitcher(player_id: int, name: str, team: str, season: int = 2026) -> dict:
+    # Import league averages lazily to avoid circular import
+    try:
+        from statcast_engine import get_league_averages
+        lg = get_league_averages()
+    except Exception:
+        lg = {"era": 4.20, "k9": 8.50, "bb9": 3.10, "whip": 1.28}
+
     base  = PITCHER_DEFAULTS.get(player_id, {})
     stats = fetch_player_season_stats(player_id, season, "pitching")
 
-    def pick(stat_key, default_key, fallback):
+    def pick(stat_key, default_key, lg_key):
         if stats and stats.get(stat_key) not in (None, "-.--", ""):
             try:
                 return float(stats[stat_key])
             except (TypeError, ValueError):
                 pass
-        return base.get(default_key, fallback)
+        return base.get(default_key, lg[lg_key])
 
-    era  = pick("era",               "era",  4.20)
-    k9   = pick("strikeoutsPer9Inn", "k9",   8.00)
-    bb9  = pick("walksPer9Inn",      "bb9",  3.00)
-    whip = pick("whip",              "whip", 1.28)
+    era  = pick("era",               "era",  "era")
+    k9   = pick("strikeoutsPer9Inn", "k9",   "k9")
+    bb9  = pick("walksPer9Inn",      "bb9",  "bb9")
+    whip = pick("whip",              "whip", "whip")
     hand = base.get("hand", "R")
 
     if player_id not in PITCHER_DEFAULTS:
@@ -538,6 +581,14 @@ def enrich_pitcher(player_id: int, name: str, team: str, season: int = 2026) -> 
 
 
 def enrich_hitter(player_id: int, name: str, team: str, season: int = 2026) -> dict:
+    # Import league averages lazily to avoid circular import
+    try:
+        from statcast_engine import get_league_averages
+        lg = get_league_averages()
+    except Exception:
+        lg = {"avg": .248, "obp": .318, "slg": .402,
+              "k_rate": .228, "bb_rate": .084, "ev": 88.5, "la": 13.0}
+
     stats = fetch_player_season_stats(player_id, season, "hitting")
     hand  = "R"
 
@@ -547,25 +598,26 @@ def enrich_hitter(player_id: int, name: str, team: str, season: int = 2026) -> d
     except (KeyError, IndexError):
         pass
 
-    def s(key, default):
+    def s(key, lg_key):
         val = stats.get(key) if stats else None
         try:
-            return float(val) if val is not None else default
+            return float(val) if val is not None else lg[lg_key]
         except (TypeError, ValueError):
-            return default
+            return lg[lg_key]
 
-    avg = s("avg",  .250)
-    obp = s("obp",  .320)
-    slg = s("slg",  .400)
-    pa  = s("plateAppearances", 1)
-    so  = s("strikeOuts", 0)
-    bb  = s("baseOnBalls", 0)
-    k_rate  = (so / pa) if pa > 0 else .210
-    bb_rate = (bb / pa) if pa > 0 else .085
+    avg = s("avg", "avg")
+    obp = s("obp", "obp")
+    slg = s("slg", "slg")
+    pa  = float(stats.get("plateAppearances", 0)) if stats else 0
+    so  = float(stats.get("strikeOuts", 0))       if stats else 0
+    bb  = float(stats.get("baseOnBalls", 0))      if stats else 0
+    k_rate  = (so / pa) if pa > 0 else lg["k_rate"]
+    bb_rate = (bb / pa) if pa > 0 else lg["bb_rate"]
 
     return {"name": name, "team": team, "id": player_id,
             "hand": hand, "avg": avg, "obp": obp, "slg": slg,
-            "k_rate": k_rate, "bb_rate": bb_rate, "ev": 88.0, "la": 13.0}
+            "k_rate": k_rate, "bb_rate": bb_rate,
+            "ev": lg["ev"], "la": lg["la"]}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -583,18 +635,30 @@ def _parse_lineup_from_game(game: dict, side: str, team_abbr: str) -> list[dict]
 
 def get_projected_lineup(team_abbr: str) -> list[dict]:
     """
-    Return the 2026 projected lineup for a team.
-    Tries the live MLB roster ranked by 2026 PA first,
-    falls back to the hard-coded 2026 depth chart.
+    Return the 2026 projected lineup for a team, filtered to active roster only.
+
+    Strategy:
+      1. Fetch the current active 26-man roster (excludes IL, paternity, suspended)
+      2. Rank non-pitchers by 2026 PA — most-used players start
+      3. If live fetch returns 7+ players, use that as the lineup
+      4. If live fetch fails, fall back to the hard-coded depth chart BUT
+         cross-reference against the active roster to remove IL players.
+      5. If active roster fetch also fails, use depth chart as-is with a warning.
     """
+    # ── Step 1: Get active roster IDs (IL players excluded automatically) ─────
+    active_ids = get_active_roster_ids(team_abbr)
+
+    # ── Step 2: Try live PA-ranked lineup from active roster ──────────────────
     team_id = TEAM_ID_MAP.get(team_abbr)
-    if team_id:
-        data    = _get(f"{MLB_API}/teams/{team_id}/roster",
-                       {"rosterType": "active", "season": 2026}) or {}
-        roster  = data.get("roster", [])
+    if team_id and active_ids:
+        data   = _get(f"{MLB_API}/teams/{team_id}/roster",
+                      {"rosterType": "active", "season": 2026}) or {}
+        roster = data.get("roster", [])
         batters = []
         for m in roster:
-            if m.get("position", {}).get("abbreviation") == "P":
+            pos  = m.get("position", {}).get("abbreviation", "")
+            # Exclude pitchers and two-way players in pitcher role
+            if pos == "P":
                 continue
             pid  = m["person"]["id"]
             name = m["person"]["fullName"]
@@ -610,26 +674,61 @@ def get_projected_lineup(team_abbr: str) -> list[dict]:
             fallback = PROJECTED_LINEUPS.get(team_abbr, [])
             while len(lineup) < 9:
                 idx = len(lineup)
-                lineup.append(fallback[idx] if idx < len(fallback)
-                               else {"name": f"{team_abbr} Hitter {idx+1}",
-                                     "id": 799999+idx, "hand": "R",
-                                     "avg": .252, "obp": .318, "slg": .405,
-                                     "k_rate": .205, "bb_rate": .081,
-                                     "ev": 87.5, "la": 12.5})
+                # Only use fallback player if they are on the active roster
+                if idx < len(fallback):
+                    fb = fallback[idx]
+                    if not active_ids or fb.get("id", 0) in active_ids:
+                        lineup.append(fb)
+                        continue
+                lineup.append({
+                    "name": f"{team_abbr} Hitter {idx+1}",
+                    "id": 799999+idx, "hand": "R",
+                    "avg": .252, "obp": .318, "slg": .405,
+                    "k_rate": .205, "bb_rate": .081, "ev": 87.5, "la": 12.5,
+                })
             for h in lineup:
                 h.setdefault("team", team_abbr)
-            log.info("  Live PA-ranked projected lineup for %s (%d players)", team_abbr, len(top9))
+            log.info("  ✅ Live IL-filtered lineup for %s (%d active batters)",
+                     team_abbr, len(top9))
             return lineup
 
-    log.info("  2026 depth-chart lineup for %s", team_abbr)
+    # ── Step 3: Fall back to depth chart, filtered by active roster ───────────
+    log.info("  ⚡ Depth-chart fallback for %s (IL filter: %s)",
+             team_abbr, "ON" if active_ids else "OFF — roster fetch failed")
+
     proj = PROJECTED_LINEUPS.get(team_abbr, [])
     if not proj:
         proj = [{"name": f"{team_abbr} Hitter {i+1}", "id": 799990+i, "hand": "R",
                  "avg": .252, "obp": .318, "slg": .405, "k_rate": .205,
                  "bb_rate": .081, "ev": 87.5, "la": 12.5} for i in range(9)]
-    for h in proj:
+
+    if active_ids:
+        # Filter out any depth-chart player whose ID is not on the active roster
+        available = [h for h in proj if h.get("id", 0) in active_ids]
+        removed   = [h["name"] for h in proj if h.get("id", 0) not in active_ids
+                     and h.get("id", 0) > 100000]  # skip placeholder IDs
+        if removed:
+            log.info("  🚑 Removed from depth chart (IL/inactive): %s",
+                     ", ".join(removed))
+    else:
+        # Active roster fetch failed — use depth chart as-is with warning
+        available = proj
+        log.warning("  ⚠️  Could not verify IL status for %s — using full depth chart",
+                    team_abbr)
+
+    # Pad to 9 if filtering removed players
+    while len(available) < 9:
+        idx = len(available)
+        available.append({
+            "name": f"{team_abbr} Hitter {idx+1}",
+            "id": 799990+idx, "hand": "R",
+            "avg": .252, "obp": .318, "slg": .405,
+            "k_rate": .205, "bb_rate": .081, "ev": 87.5, "la": 12.5,
+        })
+
+    for h in available:
         h.setdefault("team", team_abbr)
-    return proj[:9]
+    return available[:9]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
