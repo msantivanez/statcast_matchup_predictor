@@ -29,6 +29,7 @@ import argparse
 import json
 import math
 import random
+import sys
 import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,6 +47,16 @@ from io import BytesIO
 import base64
 
 warnings.filterwarnings("ignore")
+
+# Windows consoles often default to a legacy codepage (e.g. cp1252) that can't
+# encode the emoji used in this script's console output (⚾, ✅, ⚠️, →, …).
+# Force UTF-8 on stdout/stderr so print() never crashes with UnicodeEncodeError,
+# regardless of how the script is launched (terminal, double-clicked .bat, IDE, etc.).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 # ─────────────────────────────────────────────
 #  CONFIGURATION
@@ -963,7 +974,10 @@ def build_game_html(game: dict, game_idx: int, date_str: str) -> tuple[str, dict
         try:
             from statcast_engine import get_statcast_data, score_matchup_real
             data, source = get_statcast_data(pitcher["id"], hitter["id"], pitcher, hitter)
-            result = score_matchup_real(pitcher, hitter, data, source)
+            result = score_matchup_real(
+                pitcher, hitter, data, source,
+                home_team = game.get("home_team", ""),
+            )
         except Exception:
             # If statcast_engine is unavailable, fall back gracefully
             data   = generate_mock_statcast(pitcher["id"], hitter["id"])
@@ -1025,8 +1039,20 @@ def build_game_html(game: dict, game_idx: int, date_str: str) -> tuple[str, dict
         m = result["metrics"]
         src = result.get("data_source", "mock")
         src_label = {"real_h2h": "🟢 Real H2H", "arsenal": "🟡 Arsenal", "mock": "⚪ Mock"}[src]
-        n_pitches = result.get("n_pitches", 0)
+        n_pitches  = result.get("n_pitches", 0)
         confidence = result.get("confidence", 0)
+        # Platoon display
+        platoon_type   = result.get("platoon_matchup", "unknown")
+        platoon_sample = result.get("platoon_sample", 0)
+        platoon_adj    = result.get("platoon_score", 0.0)
+        platoon_emoji  = "🔴" if platoon_adj < -2 else ("🟢" if platoon_adj > 2 else "⚪")
+        platoon_label  = "Same-hand" if platoon_type == "same_hand" else ("Opp-hand" if platoon_type == "opposite_hand" else "Unknown")
+        platoon_tip    = f"{platoon_label} · adj {platoon_adj:+.1f} pts · {platoon_sample} pitches"
+        # Park factor display
+        park_factor  = result.get("park_factor", 1.0)
+        park_score   = result.get("park_score", 0.0)
+        park_emoji   = "🏔️" if park_factor >= 1.05 else ("🌊" if park_factor <= 0.97 else "⚾")
+        park_label   = f"{park_factor*100:.0f}"
         pills = f"""
         <div class="metric-pills">
           <div class="metric-pill">SwStr%: <span>{m['swstr_rate']*100:.1f}%</span></div>
@@ -1037,6 +1063,8 @@ def build_game_html(game: dict, game_idx: int, date_str: str) -> tuple[str, dict
           <div class="metric-pill">xwOBA: <span>{result['xwoba']:.3f}</span></div>
           <div class="metric-pill">EV (avg): <span>{hitter.get('ev',88.0):.1f} mph</span></div>
           <div class="metric-pill">LA sweet-spot: <span>{m['la_sweet']*100:.1f}%</span></div>
+          <div class="metric-pill" title="{platoon_tip}">{platoon_emoji} Platoon: <span>{platoon_label} ({platoon_adj:+.1f})</span></div>
+          <div class="metric-pill" title="Park factor {park_label} · score adj {park_score:+.1f}">{park_emoji} Park: <span>{park_label} ({park_score:+.1f})</span></div>
           <div class="metric-pill" title="{n_pitches} pitches · {confidence*100:.0f}% confidence">Data: <span>{src_label}</span></div>
         </div>"""
 
